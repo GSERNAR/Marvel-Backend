@@ -172,6 +172,9 @@ const watchAnyInitiativeTurn = (userId, res, sinceSeq) => {
   })
 }
 
+// Every character sheet a member controls at the table: primary + approved extra characters
+const memberSheetIds = (m) => [m?.sheetId, ...(m?.extraSheetIds ?? [])].filter(Boolean).map(String)
+
 const getTables = async (userId) => {
   return tablesModel.find({
     $or: [{ oaaId: userId }, { 'members.userId': userId }]
@@ -189,7 +192,8 @@ const getTable = async (userId, tableId) => {
   // Fetch portrait info for accepted members with sheets (primary sheet + any companion sheets)
   const primarySheetIds = table.members.filter(m => m.status === 'accepted' && m.sheetId).map(m => m.sheetId)
   const companionSheetIds = table.members.flatMap(m => m.status === 'accepted' ? (m.companionSheetIds || []) : [])
-  const sheetIds = [...primarySheetIds, ...companionSheetIds]
+  const extraSheetIds = table.members.flatMap(m => m.status === 'accepted' ? (m.extraSheetIds || []) : [])
+  const sheetIds = [...primarySheetIds, ...companionSheetIds, ...extraSheetIds]
   const portraits = await sheetsModel.find(
     { _id: { $in: sheetIds } },
     'displayName characterName level characterId formId formName'
@@ -213,6 +217,8 @@ const getTable = async (userId, tableId) => {
     companionSheetIds: m.companionSheetIds || [],
     portrait: m.sheetId ? (portraitMap[String(m.sheetId)] ?? null) : null,
     companionPortraits: (m.companionSheetIds || []).map(sid => portraitMap[String(sid)]).filter(Boolean),
+    extraSheetIds: m.extraSheetIds || [],
+    extraPortraits: (m.extraSheetIds || []).map(sid => portraitMap[String(sid)]).filter(Boolean),
   }))
 
   return {
@@ -351,7 +357,7 @@ const addCompanionSheet = async (userId, tableId, sheetId) => {
   return { companionSheetIds: member.companionSheetIds }
 }
 
-const requestSheet = async (userId, tableId, sheetId) => {
+const requestSheet = async (userId, tableId, sheetId, kind = 'primary') => {
   const table = await tablesModel.findById(tableId)
   if (!table) throw new ApiError(ErrorCode.NOT_FOUND, 'Table not found')
 
@@ -362,9 +368,12 @@ const requestSheet = async (userId, tableId, sheetId) => {
   if (!sheet) throw new ApiError(ErrorCode.NOT_FOUND, 'Sheet not found')
 
   if (!member.pendingSheets) member.pendingSheets = []
+  if (kind === 'extra' && memberSheetIds(member).includes(String(sheetId))) {
+    throw new ApiError(ErrorCode.BAD_REQUEST, 'That character is already in the table')
+  }
   const alreadyPending = member.pendingSheets.some(ps => String(ps.sheetId) === String(sheetId))
   if (!alreadyPending) {
-    member.pendingSheets.push({ sheetId: String(sheetId), sheetName: sheet.displayName })
+    member.pendingSheets.push({ sheetId: String(sheetId), sheetName: sheet.displayName, kind: kind === 'extra' ? 'extra' : 'primary' })
     await table.save()
   }
   return { pendingSheets: member.pendingSheets }
@@ -378,8 +387,16 @@ const approveSheetRequest = async (oaaId, tableId, memberId, sheetId, approve) =
   const member = table.members.find(m => String(m.userId) === String(memberId))
   if (!member) throw new ApiError(ErrorCode.NOT_FOUND, 'Member not found')
 
+  const request = (member.pendingSheets || []).find(ps => String(ps.sheetId) === String(sheetId))
   member.pendingSheets = (member.pendingSheets || []).filter(ps => String(ps.sheetId) !== String(sheetId))
-  if (approve) member.sheetId = String(sheetId)
+  if (approve && request?.kind === 'extra') {
+    if (!member.extraSheetIds) member.extraSheetIds = []
+    if (!memberSheetIds(member).includes(String(sheetId))) member.extraSheetIds.push(String(sheetId))
+  } else if (approve) {
+    member.sheetId = String(sheetId)
+    // a sheet promoted to primary can't also be an extra character
+    member.extraSheetIds = (member.extraSheetIds || []).filter(id => String(id) !== String(sheetId))
+  }
 
   await table.save()
   return { ok: true }
@@ -422,7 +439,7 @@ const getTableSheet = async (userId, tableId, sheetId) => {
 
   // All participants can see accepted member sheets, their companion sheets, and OAA NPC sheets
   const validIds = new Set([
-    ...table.members.filter(m => m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.flatMap(memberSheetIds),
     ...table.members.flatMap(m => (m.companionSheetIds || []).map(String)),
     ...table.oaaSheetIds.map(String),
   ])
@@ -447,8 +464,8 @@ const getAbsorbTargets = async (userId, tableId) => {
 
   // Other accepted members' sheets
   const memberEntries = table.members
-    .filter(m => m.status === 'accepted' && m.sheetId && String(m.userId) !== String(userId))
-    .map(m => ({ sheetId: String(m.sheetId), memberUsername: m.username, memberId: m.userId, isNpc: false }))
+    .filter(m => m.status === 'accepted' && String(m.userId) !== String(userId))
+    .flatMap(m => memberSheetIds(m).map(sid => ({ sheetId: sid, memberUsername: m.username, memberId: m.userId, isNpc: false })))
 
   // OAA NPC sheets — visible to every table participant
   const oaaEntries = (table.oaaSheetIds || []).map(sid => ({
@@ -491,6 +508,7 @@ const getAbsorbTargetsForSheet = async (userId, sheetId) => {
   let table = await tablesModel.findOne({
     $or: [
       { 'members': { $elemMatch: { sheetId: String(sheetId), status: 'accepted' } } },
+      { 'members': { $elemMatch: { extraSheetIds: String(sheetId), status: 'accepted' } } },
       { oaaSheetIds: String(sheetId) },
     ]
   })
@@ -515,6 +533,7 @@ const assistSheetForSheet = async (userId, callerSheetId, targetSheetId, body) =
   let table = await tablesModel.findOne({
     $or: [
       { 'members': { $elemMatch: { sheetId: String(callerSheetId), status: 'accepted' } } },
+      { 'members': { $elemMatch: { extraSheetIds: String(callerSheetId), status: 'accepted' } } },
       { oaaSheetIds: String(callerSheetId) },
     ]
   })
@@ -529,7 +548,7 @@ const assistSheetForSheet = async (userId, callerSheetId, targetSheetId, body) =
   const isMember = table.members.some(m => String(m.userId) === String(userId) && m.status === 'accepted')
   if (!isOaa && !isMember) throw new ApiError(ErrorCode.FORBIDDEN, 'Not a table participant')
 
-  const isMemberSheet = table.members.some(m => m.status === 'accepted' && String(m.sheetId) === String(targetSheetId))
+  const isMemberSheet = table.members.some(m => m.status === 'accepted' && memberSheetIds(m).includes(String(targetSheetId)))
   const isOaaSheet = (table.oaaSheetIds || []).map(String).includes(String(targetSheetId))
   if (!isMemberSheet && !isOaaSheet) throw new ApiError(ErrorCode.FORBIDDEN, 'Target not in this table')
 
@@ -672,7 +691,7 @@ const advanceInitiativeTurn = async (callerId, tableId) => {
     const currentIdx = table.initiative.currentTurnIndex ?? -1
     const currentSheetId = currentIdx >= 0 ? table.initiative.order[currentIdx]?.sheetId : null
     const member = table.members.find(m => m.status === 'accepted' && String(m.userId) === String(callerId))
-    if (!member || !currentSheetId || String(member.sheetId) !== String(currentSheetId)) {
+    if (!member || !currentSheetId || !memberSheetIds(member).includes(String(currentSheetId))) {
       throw new ApiError(ErrorCode.FORBIDDEN, 'Not your turn')
     }
   }
@@ -817,7 +836,8 @@ const setSheetInitiativeRoll = async (oaaId, tableId, sheetId, total, isSpeedste
   if (!table) throw new ApiError(ErrorCode.NOT_FOUND, 'Table not found')
   if (String(table.oaaId) !== String(oaaId)) throw new ApiError(ErrorCode.FORBIDDEN, 'OAA only')
   if (!table.initiative) throw new ApiError(ErrorCode.BAD_REQUEST, 'No initiative in progress')
-  if (!table.oaaSheetIds.map(String).includes(String(sheetId))) throw new ApiError(ErrorCode.FORBIDDEN, 'Sheet not in table')
+  const isExtraSheet = table.members.some(m => m.status === 'accepted' && (m.extraSheetIds || []).map(String).includes(String(sheetId)))
+  if (!table.oaaSheetIds.map(String).includes(String(sheetId)) && !isExtraSheet) throw new ApiError(ErrorCode.FORBIDDEN, 'Sheet not in table')
 
   const sheet = await sheetsModel.findById(sheetId, 'displayName characterName').lean()
   if (!table.initiative.sheetRolls) table.initiative.sheetRolls = {}
@@ -848,7 +868,7 @@ const clearInitiative = async (oaaId, tableId) => {
 // Players, everything) — the full set a table-wide combat action applies to.
 function getAllTableSheetIds(table) {
   return new Set([
-    ...table.members.filter(m => m.status === 'accepted' && m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.filter(m => m.status === 'accepted').flatMap(memberSheetIds),
     ...table.members.filter(m => m.status === 'accepted').flatMap(m => (m.companionSheetIds ?? []).map(String)),
     ...(table.oaaSheetIds ?? []).map(String),
   ])
@@ -965,7 +985,7 @@ const setCombatRole = async (oaaId, tableId, sheetId, role) => {
   if (String(table.oaaId) !== String(oaaId)) throw new ApiError(ErrorCode.FORBIDDEN, 'OAA only')
 
   const validIds = new Set([
-    ...table.members.filter(m => m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.flatMap(memberSheetIds),
     ...table.members.flatMap(m => (m.companionSheetIds || []).map(String)),
     ...table.oaaSheetIds.map(String),
   ])
@@ -988,7 +1008,7 @@ const oaaSheetCombatUpdate = async (oaaId, tableId, sheetId, body) => {
   if (String(table.oaaId) !== String(oaaId)) throw new ApiError(ErrorCode.FORBIDDEN, 'OAA only')
 
   const validIds = new Set([
-    ...table.members.filter(m => m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.flatMap(memberSheetIds),
     ...table.members.flatMap(m => (m.companionSheetIds || []).map(String)),
     ...table.oaaSheetIds.map(String),
   ])
@@ -1226,7 +1246,7 @@ const buyFromMarket = async (userId, tableId, marketKey, slotId, buyerSheetId) =
   if (!isOaa && !member) throw new ApiError(ErrorCode.FORBIDDEN, 'Not a table participant')
 
   const isOwnNpc = isOaa && table.oaaSheetIds.map(String).includes(String(buyerSheetId))
-  const isOwnMemberSheet = !!member && String(member.sheetId) === String(buyerSheetId)
+  const isOwnMemberSheet = !!member && memberSheetIds(member).includes(String(buyerSheetId))
   if (!isOwnNpc && !isOwnMemberSheet) throw new ApiError(ErrorCode.FORBIDDEN, 'You can only buy for your own sheet')
 
   const market = table.activeMarkets?.[marketKey]
@@ -1307,7 +1327,7 @@ const grantCredits = async (oaaId, tableId, sheetId, amount) => {
   // Companions never get their own S.H.I.E.L.D. Credits pool — grants only ever target a
   // primary/NPC sheet, same as before companions could be table combatants at all.
   const validIds = new Set([
-    ...table.members.filter(m => m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.flatMap(memberSheetIds),
     ...table.oaaSheetIds.map(String),
   ])
   if (!validIds.has(String(sheetId))) throw new ApiError(ErrorCode.FORBIDDEN, 'Sheet not in table')
@@ -1336,13 +1356,13 @@ const transferCredits = async (userId, tableId, fromSheetId, toSheetId, amount) 
   if (!isOaa && !member) throw new ApiError(ErrorCode.FORBIDDEN, 'Not a table participant')
 
   const isOwnNpc = isOaa && table.oaaSheetIds.map(String).includes(String(fromSheetId))
-  const isOwnMemberSheet = !!member && String(member.sheetId) === String(fromSheetId)
+  const isOwnMemberSheet = !!member && memberSheetIds(member).includes(String(fromSheetId))
   if (!isOwnNpc && !isOwnMemberSheet) throw new ApiError(ErrorCode.FORBIDDEN, 'You can only send credits from your own sheet')
 
   // Same as grantCredits — companions aren't a valid credits recipient either, only
   // primary/NPC sheets.
   const validTargets = new Set([
-    ...table.members.filter(m => m.sheetId).map(m => String(m.sheetId)),
+    ...table.members.flatMap(memberSheetIds),
     ...table.oaaSheetIds.map(String),
   ])
   if (!validTargets.has(String(toSheetId))) throw new ApiError(ErrorCode.FORBIDDEN, 'Recipient sheet not in table')
@@ -1369,7 +1389,51 @@ const transferCredits = async (userId, tableId, fromSheetId, toSheetId, amount) 
   return { fromShieldCredits: fromSheet.shieldCredits, toShieldCredits: toSheet.shieldCredits }
 }
 
+// A player rolls initiative for one of their own extra characters — stored in sheetRolls (keyed
+// by sheet), the same place the OAA's 'Player'-tagged sheets go, so each extra character gets
+// its own entry and its own turn in the published order.
+const submitExtraSheetInitiativeRoll = async (userId, tableId, sheetId, total, isSpeedster) => {
+  const table = await tablesModel.findById(tableId)
+  if (!table) throw new ApiError(ErrorCode.NOT_FOUND, 'Table not found')
+  if (!table.initiative) throw new ApiError(ErrorCode.BAD_REQUEST, 'No initiative in progress')
+  const member = table.members.find(m => String(m.userId) === String(userId) && m.status === 'accepted')
+  if (!member || !(member.extraSheetIds || []).map(String).includes(String(sheetId))) {
+    throw new ApiError(ErrorCode.FORBIDDEN, 'Not one of your extra characters')
+  }
+  const sheet = await sheetsModel.findById(sheetId, 'displayName characterName').lean()
+  if (!table.initiative.sheetRolls) table.initiative.sheetRolls = {}
+  table.initiative.sheetRolls[String(sheetId)] = {
+    displayName: sheet?.displayName ?? null,
+    characterName: sheet?.characterName ?? null,
+    total: Number(total),
+    isSpeedster: !!isSpeedster,
+    userId: String(userId),
+    username: member.username,
+  }
+  table.markModified('initiative')
+  await table.save()
+  return { ok: true }
+}
+
+// Removes one extra character from a player — the player themselves or the OAA
+const removeExtraSheet = async (callerId, tableId, memberId, sheetId) => {
+  const table = await tablesModel.findById(tableId)
+  if (!table) throw new ApiError(ErrorCode.NOT_FOUND, 'Table not found')
+  const isOaa = String(table.oaaId) === String(callerId)
+  if (!isOaa && String(callerId) !== String(memberId)) throw new ApiError(ErrorCode.FORBIDDEN, 'Not allowed')
+  const member = table.members.find(m => String(m.userId) === String(memberId))
+  if (!member) throw new ApiError(ErrorCode.NOT_FOUND, 'Member not found')
+  member.extraSheetIds = (member.extraSheetIds || []).filter(id => String(id) !== String(sheetId))
+  if (table.initiative?.sheetRolls?.[String(sheetId)]) {
+    delete table.initiative.sheetRolls[String(sheetId)]
+    table.markModified('initiative')
+  }
+  await table.save()
+  return { extraSheetIds: member.extraSheetIds }
+}
+
 module.exports = {
+  submitExtraSheetInitiativeRoll, removeExtraSheet,
   getTables, getTable, createTable, deleteTable,
   inviteMember, respondToInvitation, selectSheet,
   addOaaSheet, removeOaaSheet, addCompanionSheet,

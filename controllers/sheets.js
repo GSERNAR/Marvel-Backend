@@ -31,6 +31,10 @@ const detachSheetFromTables = async (sheetId) => {
     { arrayFilters: [{ 'm.sheetId': sid }] }
   )
   await tablesModel.updateMany(
+    { 'members.extraSheetIds': sid },
+    { $pull: { 'members.$[].extraSheetIds': sid } }
+  )
+  await tablesModel.updateMany(
     { 'members.pendingSheets.sheetId': sid },
     { $pull: { 'members.$[].pendingSheets': { sheetId: sid } } }
   )

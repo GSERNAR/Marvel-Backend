@@ -14,7 +14,11 @@ const TableSchema = new mongoose.Schema(
         username: { type: String },
         status: { type: String, enum: ['pending', 'accepted', 'declined'], default: 'pending' },
         sheetId: { type: String, default: null },
-        pendingSheets: [{ sheetId: String, sheetName: String }],
+        // kind 'extra' = a request to add a second character alongside the primary one
+        pendingSheets: [{ sheetId: String, sheetName: String, kind: { type: String, default: 'primary' } }],
+        // Extra full characters this player controls at the same time as their primary sheet
+        // (OAA-approved). Each one rolls its own initiative and takes its own turn.
+        extraSheetIds: [{ type: String }],
         // Companion sheets the player summoned for their own primary sheet — auto-attached, no
         // OAA approval needed (unlike pendingSheets, which swaps the member's primary sheet).
         companionSheetIds: [{ type: String }],

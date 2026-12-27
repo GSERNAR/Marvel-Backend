@@ -17,6 +17,7 @@ const {
   watchAnyInitiativeTurn,
   setMarket, closeMarket, buyFromMarket,
   grantCredits, transferCredits,
+  submitExtraSheetInitiativeRoll, removeExtraSheet,
 } = require('../controllers/tables')
 
 router.get('/', authMiddleware, handleError(req => getTables(req.tokenBody.id)))
@@ -67,7 +68,15 @@ router.post('/:id/companion-sheets', authMiddleware, handleError(req =>
 ))
 
 router.post('/:id/request-sheet', authMiddleware, handleError(req =>
-  requestSheet(req.tokenBody.id, req.params.id, req.body.sheetId)
+  requestSheet(req.tokenBody.id, req.params.id, req.body.sheetId, req.body.kind)
+))
+
+router.delete('/:id/members/:userId/extra-sheets/:sheetId', authMiddleware, handleError(req =>
+  removeExtraSheet(req.tokenBody.id, req.params.id, req.params.userId, req.params.sheetId)
+))
+
+router.post('/:id/initiative/extra-sheet-roll', authMiddleware, handleError(req =>
+  submitExtraSheetInitiativeRoll(req.tokenBody.id, req.params.id, req.body.sheetId, req.body.total, req.body.isSpeedster)
 ))
 
 router.post('/:id/approve-sheet', authMiddleware, handleError(req =>
