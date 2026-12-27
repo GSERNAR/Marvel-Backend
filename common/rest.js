@@ -60,7 +60,9 @@ function reloadWeaponsOnLongRest(equippedWeapons) {
   return (equippedWeapons ?? []).map((w) => {
     const capacity = RELOAD_CAPACITY[w?.key]
     if (capacity == null) return w
-    return { ...w, ammo: capacity + (ATTACHMENT_EXTRA_AMMO[w.attachment] ?? 0) }
+    // Mods live in w.attachments (array); older weapons stored a single w.attachment string.
+    const mods = Array.isArray(w.attachments) ? w.attachments : (w.attachment ? [w.attachment] : [])
+    return { ...w, ammo: capacity + mods.reduce((sum, m) => sum + (ATTACHMENT_EXTRA_AMMO[m] ?? 0), 0) }
   })
 }
 

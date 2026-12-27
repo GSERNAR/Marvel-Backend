@@ -11,6 +11,10 @@ const CharacterType = {
     },
     NPC: {
         value: 'npc'
+    },
+    // Hidden characters: only listed on the frontend's /secret-heroes page
+    SECRET: {
+        value: 'secret'
     }
 }
 
